@@ -1,0 +1,41 @@
+plugins {
+    java
+    id("org.jetbrains.intellij.platform") version "2.20.1"
+}
+
+group = "com.github.tpluscode"
+version = "0.1.0"
+
+val localIdePath = providers.gradleProperty("localIdePath").orNull
+
+repositories {
+    mavenCentral()
+    intellijPlatform {
+        defaultRepositories()
+    }
+}
+
+dependencies {
+    intellijPlatform {
+        if (localIdePath == null) {
+            intellijIdea("2026.3.0.1")
+        } else {
+            local(localIdePath)
+        }
+    }
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+intellijPlatform {
+    buildSearchableOptions = false
+
+    pluginConfiguration {
+        ideaVersion {
+            sinceBuild = "263"
+        }
+    }
+}
