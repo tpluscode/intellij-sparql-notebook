@@ -1,0 +1,22 @@
+[
+  {
+    "kind": 1,
+    "language": "markdown",
+    "value": "# Compatibility fixture\n",
+    "metadata": {}
+  },
+  {
+    "kind": 2,
+    "language": "sparql",
+    "value": "SELECT * WHERE { ?subject ?predicate ?object }",
+    "metadata": {
+      "file": "queries/example.rq",
+      "custom": {
+        "keep": true
+      }
+    },
+    "futureCellField": {
+      "keep": true
+    }
+  }
+]
