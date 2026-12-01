@@ -33,9 +33,11 @@ Linked query files are never overwritten by notebook saves. Edited linked cells
 are preserved in uniquely named `sparql-notebook-recovery-*` files beside their
 linked files, and the editor reports their paths; reconcile those copies manually.
 This also preserves edits when the original linked file changes, is replaced, is
-deleted, or is a symbolic link. Use **Export Markdown** in the editor toolbar to
-create a Markdown document. Invalid notebook JSON is reported without replacing
-its contents; use the adjacent raw-text editor tab to inspect or repair it.
+deleted, or is a symbolic link. **Export Markdown** writes a same-basename `.md`
+file beside the notebook; replacing an existing export requires confirmation and
+is blocked if that file has unsaved IDE edits. Invalid notebook JSON is reported
+without replacing its contents; use the adjacent raw-text editor tab to inspect
+or repair it.
 
 Query execution and inline results are planned for a later stage and are not
 available yet.

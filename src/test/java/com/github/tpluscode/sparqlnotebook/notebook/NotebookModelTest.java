@@ -239,6 +239,13 @@ class NotebookModelTest {
         assertEquals("# Title\n\n\n```sparql\nSELECT * WHERE {}\n\n```\n", markdown);
     }
 
+    @Test
+    void placesMarkdownExportBesideNotebookWithTheSameBaseName() {
+        Path notebookFile = temporaryDirectory.resolve("example.sparqlbook");
+
+        assertEquals(temporaryDirectory.resolve("example.md"), MarkdownExporter.defaultOutputPath(notebookFile));
+    }
+
     private static Notebook linkedNotebook(String file, String value) {
         Notebook notebook = Notebook.empty();
         notebook.addCell(linkedCell(file, value));

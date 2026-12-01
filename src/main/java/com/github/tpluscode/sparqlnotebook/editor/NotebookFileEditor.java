@@ -9,9 +9,6 @@ import com.github.tpluscode.sparqlnotebook.notebook.NotebookFormatException;
 import com.github.tpluscode.sparqlnotebook.notebook.NotebookSerializer;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
-import com.intellij.openapi.fileChooser.FileChooserFactory;
-import com.intellij.openapi.fileChooser.FileSaverDescriptor;
-import com.intellij.openapi.fileChooser.FileSaverDialog;
 import com.intellij.openapi.command.WriteCommandAction;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.event.DocumentEvent;
@@ -25,7 +22,6 @@ import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VirtualFile;
-import com.intellij.openapi.vfs.VirtualFileWrapper;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -319,28 +315,40 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         if (notebook == null) {
             return;
         }
-        FileSaverDescriptor descriptor = new FileSaverDescriptor(
-                "Export SPARQL Notebook as Markdown", "Choose a destination for the Markdown export", "md");
-        FileSaverDialog dialog = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project);
-        VirtualFileWrapper destination = dialog.save(file.getNameWithoutExtension() + ".md");
-        if (destination == null) {
-            return;
-        }
-        Path path = destination.getFile().toPath();
-        if (path.getFileName().toString().lastIndexOf('.') < 0) {
-            path = path.resolveSibling(path.getFileName() + ".md");
-        }
         try {
             Path notebookPath = file.toNioPath().toAbsolutePath().normalize();
-            Path exportPath = path.toAbsolutePath().normalize();
+            Path exportPath = MarkdownExporter.defaultOutputPath(notebookPath);
             if (exportPath.equals(notebookPath)
                     || Files.exists(exportPath) && Files.isSameFile(exportPath, notebookPath)) {
                 Messages.showErrorDialog(project, "Markdown export cannot replace the notebook file.",
                         "SPARQL Notebook");
                 return;
             }
-            Files.writeString(path, new MarkdownExporter().export(notebook));
-            VirtualFile parent = file.getFileSystem().findFileByPath(path.getParent().toString());
+
+            boolean replacing = Files.exists(exportPath);
+            VirtualFile exportFile = replacing
+                    ? LocalFileSystem.getInstance().refreshAndFindFileByNioFile(exportPath)
+                    : null;
+            Document exportDocument = exportFile == null
+                    ? null
+                    : FileDocumentManager.getInstance().getCachedDocument(exportFile);
+            if (exportDocument != null && FileDocumentManager.getInstance().isDocumentUnsaved(exportDocument)) {
+                Messages.showErrorDialog(project,
+                        "Cannot replace the Markdown export because it has unsaved IDE changes. Save or close it first.",
+                        "SPARQL Notebook");
+                return;
+            }
+            if (replacing && Messages.showYesNoDialog(project,
+                    "The Markdown export already exists. Replace it?", "Replace Markdown Export",
+                    Messages.getQuestionIcon()) != Messages.YES) {
+                return;
+            }
+
+            Files.writeString(exportPath, new MarkdownExporter().export(notebook));
+            if (exportFile != null && exportDocument != null) {
+                FileDocumentManager.getInstance().reloadFiles(exportFile);
+            }
+            VirtualFile parent = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(exportPath.getParent());
             if (parent != null) {
                 parent.refresh(false, false);
             }
