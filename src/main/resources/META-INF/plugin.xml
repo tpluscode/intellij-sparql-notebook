@@ -5,6 +5,11 @@
     <description>An IntelliJ IDEA plugin for working with SPARQL notebooks.</description>
     <depends>com.intellij.modules.platform</depends>
     <extensions defaultExtensionNs="com.intellij">
+        <applicationService serviceImplementation="com.github.tpluscode.sparqlnotebook.connection.RemoteConnectionSettings" />
+        <applicationConfigurable parentId="tools"
+                                 instance="com.github.tpluscode.sparqlnotebook.connection.RemoteConnectionsConfigurable"
+                                 id="com.github.tpluscode.sparqlnotebook.remoteConnections"
+                                 displayName="SPARQL Notebook" />
         <fileType name="SPARQL Notebook"
                   language="SPARQL_NOTEBOOK"
                   implementationClass="com.github.tpluscode.sparqlnotebook.editor.NotebookFileType"

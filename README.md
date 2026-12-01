@@ -47,8 +47,13 @@ IDE. In an external editor, change the linked query file and the linked cell's
 While the notebook editor is open, edits normally propagate immediately and
 therefore do not create a conflict.
 
-Query execution and inline results are planned for a later stage and are not
-available yet.
+## Remote connections
+
+Configure remote connections under **Settings | Tools | SPARQL Notebook**. Each
+connection has a required HTTP(S) query endpoint, an optional update endpoint,
+and an optional username. Passwords are stored in the IDE Password Safe, keyed
+by a stable connection ID; endpoint URLs containing credentials are rejected.
+Remote query and update execution are not available yet.
 
 ## License
 
