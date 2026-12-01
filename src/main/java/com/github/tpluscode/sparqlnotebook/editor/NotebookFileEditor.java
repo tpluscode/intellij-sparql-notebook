@@ -694,6 +694,15 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
     }
 
     private void exportMarkdown() {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (disposed || project.isDisposed()) {
+                return;
+            }
+            exportMarkdownNow();
+        }, ModalityState.defaultModalityState());
+    }
+
+    private void exportMarkdownNow() {
         if (notebook == null) {
             return;
         }
