@@ -41,6 +41,12 @@ is blocked if that file has unsaved IDE edits. Invalid notebook JSON is reported
 without replacing its contents; use the adjacent raw-text editor tab to inspect
 or repair it.
 
+To exercise a genuine merge, close both the notebook and linked-query tabs in the
+IDE. In an external editor, change the linked query file and the linked cell's
+`value` in the notebook JSON to different contents, then reopen the notebook.
+While the notebook editor is open, edits normally propagate immediately and
+therefore do not create a conflict.
+
 Query execution and inline results are planned for a later stage and are not
 available yet.
 

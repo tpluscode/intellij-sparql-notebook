@@ -33,19 +33,41 @@ public final class LinkedQueryFiles {
     }
 
     public void attach(NotebookCell cell, Path notebookFile, String linkedFile) throws IOException {
-        Path queryFile = resolve(notebookFile.toAbsolutePath().normalize(), linkedFile);
+        Path notebookPath = notebookFile.toAbsolutePath().normalize();
+        Path queryFile = resolve(notebookPath, linkedFile);
         if (!Files.isRegularFile(queryFile)) {
             throw new LinkedFileConflictException("Linked query file is missing: " + queryFile);
         }
-        String contents = Files.readString(queryFile);
-        String known = synchronizedContents.get(queryFile);
-        if (known != null && !known.equals(contents)) {
-            throw new LinkedFileConflictException("Linked query file changed outside the notebook: " + queryFile);
+        attachResolved(cell, notebookPath, linkedFile, queryFile, Files.readString(queryFile));
+    }
+
+    public void attach(NotebookCell cell, Path notebookFile, String linkedFile, String contents) throws IOException {
+        Path notebookPath = notebookFile.toAbsolutePath().normalize();
+        Path queryFile = resolve(notebookPath, linkedFile);
+        if (!Files.isRegularFile(queryFile)) {
+            throw new LinkedFileConflictException("Linked query file is missing: " + queryFile);
         }
-        synchronizedContents.put(queryFile, contents);
-        unresolvedConflicts.remove(queryFile);
+        attachResolved(cell, notebookPath, linkedFile, queryFile, contents);
+    }
+
+    private void attachResolved(NotebookCell cell, Path notebookPath, String linkedFile, Path queryFile,
+                                String contents) throws IOException {
+        String known = synchronizedContents.get(queryFile);
+        boolean sameLinkedFile = cell.linkedFile() != null
+                && resolve(notebookPath, cell.linkedFile()).equals(queryFile);
+        boolean preserveCellContents = sameLinkedFile && !cell.value().equals(contents);
+        if (known == null && !unresolvedConflicts.contains(queryFile)) {
+            synchronizedContents.put(queryFile, contents);
+        } else if (known != null && !known.equals(contents)) {
+            unresolvedConflicts.add(queryFile);
+        }
+        if (preserveCellContents) {
+            unresolvedConflicts.add(queryFile);
+        }
         cell.setLinkedFile(linkedFile);
-        cell.setValue(contents);
+        if (!preserveCellContents) {
+            cell.setValue(contents);
+        }
     }
 
     public void load(Notebook notebook, Path notebookFile) throws IOException {

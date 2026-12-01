@@ -12,6 +12,7 @@ import com.intellij.diff.merge.MergeResult;
 import com.intellij.diff.merge.TextMergeRequest;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
+import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.command.WriteCommandAction;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.event.DocumentEvent;
@@ -265,7 +266,7 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
                     VirtualFile queryFile = LocalFileSystem.getInstance().findFileByNioFile(queryPath);
                     Document queryDocument = queryFile == null || !queryFile.isValid()
                             ? null
-                            : FileDocumentManager.getInstance().getDocument(queryFile);
+                            : ReadAction.compute(() -> FileDocumentManager.getInstance().getDocument(queryFile));
                     if (queryDocument == null) {
                         showError("Linked query file is unavailable: " + queryPath);
                         continue;
@@ -534,7 +535,7 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         if (selectedFile == null) {
             return;
         }
-        linkCell(cell, selectedFile.toNioPath());
+        linkCell(cell, selectedFile);
     }
 
     private TransferHandler queryFileTransferHandler(NotebookCell cell) {
@@ -558,7 +559,13 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
                                 || !(files.get(0) instanceof File droppedFile)) {
                             return false;
                         }
-                        linkCell(cell, droppedFile.toPath());
+                        VirtualFile queryFile = LocalFileSystem.getInstance()
+                                .refreshAndFindFileByNioFile(droppedFile.toPath().toAbsolutePath().normalize());
+                        if (queryFile == null) {
+                            showError("Could not find the dropped query file in the IDE: " + droppedFile);
+                            return false;
+                        }
+                        linkCell(cell, queryFile);
                         return true;
                     }
                     JTextArea textArea = (JTextArea) support.getComponent();
@@ -593,7 +600,7 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         };
     }
 
-    private void linkCell(NotebookCell cell, Path queryFile) {
+    private void linkCell(NotebookCell cell, VirtualFile queryFile) {
         if (!cell.value().isEmpty() && Messages.showYesNoDialog(project,
                 "Linking replaces the cell text with the query file contents. Continue?",
                 "Link Query File", null) != Messages.YES) {
@@ -601,10 +608,15 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         }
         try {
             boolean wasModified = isModified();
-            String linkedPath = LinkedQueryFiles.referenceFor(file.toNioPath(), queryFile);
-            linkedQueryFiles.attach(cell, file.toNioPath(), linkedPath);
+            String linkedPath = LinkedQueryFiles.referenceFor(file.toNioPath(), queryFile.toNioPath());
+            Document queryDocument = ReadAction.compute(() -> FileDocumentManager.getInstance().getDocument(queryFile));
+            if (queryDocument == null) {
+                throw new IOException("Could not open the query file in the IDE: " + queryFile.getPath());
+            }
+            String contents = ReadAction.compute(queryDocument::getText);
+            linkedQueryFiles.attach(cell, file.toNioPath(), linkedPath, contents);
             refreshLinkedDocumentListeners();
-            writeNotebookDocument();
+            writeNotebookDocument(this::synchronizeNotebookChanges);
             rebuildCells();
             fireModifiedChange(wasModified);
         } catch (IOException e) {
@@ -825,6 +837,9 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
 
     @Override
     public void dispose() {
+        if (disposed) {
+            return;
+        }
         disposed = true;
         document.removeDocumentListener(documentListener);
         linkedDocumentListeners.forEach((linkedDocument, listener) -> linkedDocument.removeDocumentListener(listener));

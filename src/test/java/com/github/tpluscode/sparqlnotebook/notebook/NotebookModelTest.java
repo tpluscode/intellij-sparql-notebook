@@ -101,6 +101,63 @@ class NotebookModelTest {
     }
 
     @Test
+    void attachingAChangedQueryPreservesItsPriorSynchronizationBaseline() throws IOException {
+        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
+        Path queryFile = temporaryDirectory.resolve("query.rq");
+        Files.writeString(queryFile, "baseline");
+        Notebook notebook = linkedNotebook("query.rq", "baseline");
+        LinkedQueryFiles links = new LinkedQueryFiles();
+        links.load(notebook, notebookFile);
+
+        Files.writeString(queryFile, "query side edit");
+        NotebookCell newCell = NotebookCell.sparql("draft");
+        links.attach(newCell, notebookFile, "query.rq");
+
+        assertEquals("query side edit", newCell.value());
+        assertEquals("baseline", links.synchronizedContents(queryFile));
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                links.decide(notebook.cells().get(0), notebookFile, "query side edit"));
+    }
+
+    @Test
+    void reattachingTheSameChangedFilePreservesNotebookEditsForMerge() throws IOException {
+        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
+        Path queryFile = temporaryDirectory.resolve("query.rq");
+        Files.writeString(queryFile, "baseline");
+        Notebook notebook = linkedNotebook("query.rq", "baseline");
+        NotebookCell cell = notebook.cells().get(0);
+        LinkedQueryFiles links = new LinkedQueryFiles();
+        links.load(notebook, notebookFile);
+        cell.setValue("notebook side edit");
+        Files.writeString(queryFile, "query side edit");
+
+        links.attach(cell, notebookFile, "query.rq");
+
+        assertEquals("notebook side edit", cell.value());
+        assertEquals("baseline", links.synchronizedContents(queryFile));
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                links.decide(cell, notebookFile, "query side edit"));
+    }
+
+    @Test
+    void attachUsesCurrentDocumentContentsAndRetainsAnExistingBaseline() throws IOException {
+        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
+        Path queryFile = temporaryDirectory.resolve("query.rq");
+        Files.writeString(queryFile, "saved contents");
+        Notebook notebook = linkedNotebook("query.rq", "saved contents");
+        LinkedQueryFiles links = new LinkedQueryFiles();
+        links.load(notebook, notebookFile);
+        NotebookCell newCell = NotebookCell.sparql("draft");
+
+        links.attach(newCell, notebookFile, "query.rq", "unsaved document contents");
+
+        assertEquals("unsaved document contents", newCell.value());
+        assertEquals("saved contents", links.synchronizedContents(queryFile));
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                links.decide(notebook.cells().get(0), notebookFile, "unsaved document contents"));
+    }
+
+    @Test
     void storesNotebookRelativeReferencesForNearbyQueriesAndAbsoluteReferencesOtherwise() {
         Path notebookFile = temporaryDirectory.resolve("notebooks/notebook.sparqlbook");
         Path nearbyQuery = temporaryDirectory.resolve("notebooks/queries/query.rq");
