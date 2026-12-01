@@ -4,4 +4,16 @@
     <vendor url="https://github.com/tpluscode">Tomasz Pluskiewicz</vendor>
     <description>An IntelliJ IDEA plugin for working with SPARQL notebooks.</description>
     <depends>com.intellij.modules.platform</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <fileType name="SPARQL Notebook"
+                  language="SPARQL_NOTEBOOK"
+                  implementationClass="com.github.tpluscode.sparqlnotebook.editor.NotebookFileType"
+                  fieldName="INSTANCE"
+                  extensions="sparqlbook" />
+        <fileEditorProvider implementation="com.github.tpluscode.sparqlnotebook.editor.NotebookFileEditorProvider" />
+    </extensions>
+    <applicationListeners>
+        <listener class="com.github.tpluscode.sparqlnotebook.editor.NotebookFileDocumentManagerListener"
+                  topic="com.intellij.openapi.fileEditor.FileDocumentManagerListener" />
+    </applicationListeners>
 </idea-plugin>

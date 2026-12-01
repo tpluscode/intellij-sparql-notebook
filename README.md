@@ -23,6 +23,23 @@ version, pass `-PlocalIdePath="/path/to/IntelliJ IDEA.app"` to the Gradle comman
 See [the upstream compatibility baseline](docs/upstream-compatibility.md) for the
 pinned notebook format and behavior this plugin targets.
 
+## Notebook editing
+
+Open a `.sparqlbook` file to use the notebook editor. Add Markdown or SPARQL
+cells, edit their contents, reorder or remove them, then save with the IDE's
+normal save command. Linked `.sparql` and `.rq` files are loaded relative to the
+notebook (or from an absolute path); use **Link query** to attach an existing file.
+Linked query files are never overwritten by notebook saves. Edited linked cells
+are preserved in uniquely named `sparql-notebook-recovery-*` files beside their
+linked files, and the editor reports their paths; reconcile those copies manually.
+This also preserves edits when the original linked file changes, is replaced, is
+deleted, or is a symbolic link. Use **Export Markdown** in the editor toolbar to
+create a Markdown document. Invalid notebook JSON is reported without replacing
+its contents; use the adjacent raw-text editor tab to inspect or repair it.
+
+Query execution and inline results are planned for a later stage and are not
+available yet.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
