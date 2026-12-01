@@ -1,18 +1,23 @@
 package com.github.tpluscode.sparqlnotebook.editor;
 
 import com.github.tpluscode.sparqlnotebook.notebook.LinkedQueryFiles;
-import com.github.tpluscode.sparqlnotebook.notebook.LinkedFileConflictException;
 import com.github.tpluscode.sparqlnotebook.notebook.MarkdownExporter;
 import com.github.tpluscode.sparqlnotebook.notebook.Notebook;
 import com.github.tpluscode.sparqlnotebook.notebook.NotebookCell;
 import com.github.tpluscode.sparqlnotebook.notebook.NotebookFormatException;
 import com.github.tpluscode.sparqlnotebook.notebook.NotebookSerializer;
+import com.intellij.diff.DiffManager;
+import com.intellij.diff.DiffRequestFactory;
+import com.intellij.diff.merge.MergeResult;
+import com.intellij.diff.merge.TextMergeRequest;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.command.WriteCommandAction;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.event.DocumentEvent;
 import com.intellij.openapi.editor.event.DocumentListener;
+import com.intellij.openapi.fileChooser.FileChooser;
+import com.intellij.openapi.fileChooser.FileChooserDescriptor;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.fileEditor.FileEditor;
 import com.intellij.openapi.fileEditor.FileEditorState;
@@ -36,17 +41,32 @@ import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.JToolBar;
 import javax.swing.SwingUtilities;
+import javax.swing.TransferHandler;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
+import java.awt.datatransfer.UnsupportedFlavorException;
 import java.beans.PropertyChangeListener;
 import java.beans.PropertyChangeSupport;
+import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class NotebookFileEditor extends UserDataHolderBase implements FileEditor {
@@ -57,6 +77,10 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
     private final Document document;
     private final NotebookSerializer serializer = new NotebookSerializer();
     private final LinkedQueryFiles linkedQueryFiles = new LinkedQueryFiles();
+    private final Map<Path, Document> linkedDocuments = new LinkedHashMap<>();
+    private final Map<Document, DocumentListener> linkedDocumentListeners = new IdentityHashMap<>();
+    private final Set<Document> synchronizingDocuments = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Path> activeMerges = new HashSet<>();
     private final PropertyChangeSupport propertyChanges = new PropertyChangeSupport(this);
     private final JPanel component = new JPanel(new BorderLayout());
     private final JPanel cellList = new JPanel();
@@ -100,22 +124,11 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
 
         try {
             notebook = deserializeDocument();
-            Notebook loadedNotebook = serializer.deserialize(serializer.serialize(notebook));
-            linkedQueryFiles.load(loadedNotebook, file.toNioPath());
-            if (!loadedNotebook.equals(notebook)) {
-                int choice = Messages.showYesNoCancelDialog(project,
-                        "Linked query files differ from their notebook cells. Which contents should be used?",
-                        "Linked Query Files", "Use Linked Files", "Keep Notebook Cells", "Cancel", null);
-                if (choice == Messages.YES) {
-                    notebook = loadedNotebook;
-                    writeNotebookDocument();
-                } else if (choice != Messages.NO) {
-                    notebook = null;
-                    showError("Notebook opening canceled; its contents were not changed.");
-                    return;
-                }
-            }
+            linkedQueryFiles.load(notebook, file.toNioPath());
+            refreshLinkedDocumentListeners();
             rebuildCells();
+            ApplicationManager.getApplication().invokeLater(
+                    this::synchronizeNotebookChanges, ModalityState.defaultModalityState());
         } catch (NotebookFormatException e) {
             notebook = null;
             showError("Cannot open notebook: " + e.getMessage());
@@ -153,9 +166,13 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         try {
             notebook = deserializeDocument();
             clearMessage();
+            refreshLinkedDocumentListeners();
             rebuildCells();
+            ApplicationManager.getApplication().invokeLater(
+                    this::synchronizeNotebookChanges, ModalityState.defaultModalityState());
         } catch (NotebookFormatException e) {
             notebook = null;
+            refreshLinkedDocumentListeners();
             rebuildCells();
             showError("Notebook JSON is currently invalid: " + e.getMessage());
         }
@@ -215,7 +232,14 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
                 updateCell(cell, textArea.getText());
             }
         });
-        panel.add(new JScrollPane(textArea), BorderLayout.CENTER);
+        JScrollPane scrollPane = new JScrollPane(textArea);
+        if (cell.kind() == NotebookCell.CODE) {
+            TransferHandler transferHandler = queryFileTransferHandler(cell);
+            panel.setTransferHandler(transferHandler);
+            textArea.setTransferHandler(transferHandler);
+            scrollPane.setTransferHandler(transferHandler);
+        }
+        panel.add(scrollPane, BorderLayout.CENTER);
         return panel;
     }
 
@@ -225,16 +249,351 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         }
         boolean wasModified = isModified();
         cell.setValue(value);
-        writeNotebookDocument();
+        writeNotebookDocument(this::synchronizeNotebookChanges);
         fireModifiedChange(wasModified);
     }
 
-    private void linkCell(NotebookCell cell) {
-        String path = Messages.showInputDialog(project, "Path to an existing .sparql or .rq file:",
-                "Link Query File", null, cell.linkedFile(), null);
-        if (path == null) {
+    private void refreshLinkedDocumentListeners() {
+        Map<Path, Document> activeDocuments = new LinkedHashMap<>();
+        if (notebook != null) {
+            for (NotebookCell cell : notebook.cells()) {
+                if (cell.linkedFile() == null) {
+                    continue;
+                }
+                try {
+                    Path queryPath = linkedQueryPath(cell);
+                    VirtualFile queryFile = LocalFileSystem.getInstance().findFileByNioFile(queryPath);
+                    Document queryDocument = queryFile == null || !queryFile.isValid()
+                            ? null
+                            : FileDocumentManager.getInstance().getDocument(queryFile);
+                    if (queryDocument == null) {
+                        showError("Linked query file is unavailable: " + queryPath);
+                        continue;
+                    }
+                    activeDocuments.put(queryPath, queryDocument);
+                } catch (IOException e) {
+                    showError("Could not resolve a linked query file: " + e.getMessage());
+                }
+            }
+        }
+
+        Set<Document> activeDocumentsSet = Collections.newSetFromMap(new IdentityHashMap<>());
+        activeDocumentsSet.addAll(activeDocuments.values());
+        linkedDocumentListeners.entrySet().removeIf(entry -> {
+            if (activeDocumentsSet.contains(entry.getKey())) {
+                return false;
+            }
+            entry.getKey().removeDocumentListener(entry.getValue());
+            return true;
+        });
+        linkedDocuments.clear();
+        linkedDocuments.putAll(activeDocuments);
+        for (Document queryDocument : activeDocuments.values()) {
+            linkedDocumentListeners.computeIfAbsent(queryDocument, document -> {
+                DocumentListener listener = new DocumentListener() {
+                    @Override
+                    public void documentChanged(@NotNull DocumentEvent event) {
+                        if (!disposed && !synchronizingDocuments.contains(document)) {
+                            ApplicationManager.getApplication().invokeLater(
+                                    NotebookFileEditor.this::synchronizeNotebookChanges,
+                                    ModalityState.defaultModalityState());
+                        }
+                    }
+                };
+                document.addDocumentListener(listener);
+                return listener;
+            });
+        }
+    }
+
+    private void synchronizeNotebookChanges() {
+        if (disposed || project.isDisposed() || notebook == null) {
             return;
         }
+        for (Map.Entry<Path, Document> entry : new ArrayList<>(linkedDocuments.entrySet())) {
+            synchronizeLinkedPath(entry.getKey(), entry.getValue());
+        }
+    }
+
+    void synchronizeAfterDocumentSave(Document savedDocument) {
+        if (savedDocument == document || linkedDocumentListeners.containsKey(savedDocument)) {
+            ApplicationManager.getApplication().invokeLater(
+                    this::synchronizeNotebookChanges, ModalityState.defaultModalityState());
+        }
+    }
+
+    private void synchronizeLinkedPath(Path queryPath, Document queryDocument) {
+        if (disposed || notebook == null || activeMerges.contains(queryPath)) {
+            return;
+        }
+        VirtualFile queryFile = FileDocumentManager.getInstance().getFile(queryDocument);
+        if (queryFile == null || !queryFile.isValid()) {
+            linkedQueryFiles.markConflict(queryPath);
+            showError("Linked query file is no longer available: " + queryPath);
+            return;
+        }
+        List<NotebookCell> cells = linkedCells(queryPath);
+        if (cells.isEmpty()) {
+            return;
+        }
+        String notebookContents = cells.get(0).value();
+        if (cells.stream().anyMatch(cell -> !cell.value().equals(notebookContents))) {
+            linkedQueryFiles.markConflict(queryPath);
+            showError("Multiple notebook cells link to " + queryPath
+                    + " with different contents. Make the linked cells identical before synchronizing.");
+            return;
+        }
+
+        String queryContents = queryDocument.getText();
+        LinkedQueryFiles.SyncAction action;
+        try {
+            action = linkedQueryFiles.decide(cells.get(0), file.toNioPath(), queryContents);
+        } catch (IOException e) {
+            linkedQueryFiles.markConflict(queryPath);
+            showError("Could not synchronize linked query file: " + e.getMessage());
+            return;
+        }
+
+        switch (action) {
+            case UNCHANGED -> linkedQueryFiles.markSynchronized(queryPath, queryContents);
+            case NOTEBOOK_TO_QUERY -> {
+                if (setDocumentText(queryDocument, notebookContents)) {
+                    linkedQueryFiles.markSynchronized(queryPath, notebookContents);
+                    clearMessage();
+                } else {
+                    linkedQueryFiles.markConflict(queryPath);
+                }
+            }
+            case QUERY_TO_NOTEBOOK -> {
+                cells.forEach(cell -> cell.setValue(queryContents));
+                linkedQueryFiles.markConflict(queryPath);
+                activeMerges.add(queryPath);
+                rebuildCells();
+                writeNotebookDocument(
+                        () -> {
+                            if (!queryDocument.getText().equals(queryContents)) {
+                                linkedQueryFiles.markConflict(queryPath);
+                                activeMerges.remove(queryPath);
+                                ApplicationManager.getApplication().invokeLater(
+                                        this::synchronizeNotebookChanges, ModalityState.defaultModalityState());
+                                return;
+                            }
+                            linkedQueryFiles.markSynchronized(queryPath, queryContents);
+                            activeMerges.remove(queryPath);
+                            clearMessage();
+                        },
+                        () -> activeMerges.remove(queryPath));
+            }
+            case MERGE -> showLinkedQueryMerge(queryPath, queryDocument, cells, notebookContents, queryContents);
+        }
+    }
+
+    private void showLinkedQueryMerge(Path queryPath, Document queryDocument, List<NotebookCell> cells,
+                                      String notebookContents, String queryContents) {
+        VirtualFile queryFile = FileDocumentManager.getInstance().getFile(queryDocument);
+        if (queryFile == null || !queryFile.isValid()) {
+            linkedQueryFiles.markConflict(queryPath);
+            showError("Linked query file is no longer available: " + queryPath);
+            return;
+        }
+        if (!queryFile.isWritable()) {
+            linkedQueryFiles.markConflict(queryPath);
+            showError("Linked query file is read-only: " + queryPath);
+            return;
+        }
+
+        linkedQueryFiles.markConflict(queryPath);
+        activeMerges.add(queryPath);
+        String baseline = linkedQueryFiles.synchronizedContents(queryPath);
+        if (baseline == null) {
+            baseline = "";
+        }
+        try {
+            TextMergeRequest[] requestHolder = new TextMergeRequest[1];
+            TextMergeRequest request = DiffRequestFactory.getInstance().createTextMergeRequest(
+                    project,
+                    queryFile,
+                    List.of(notebookContents.getBytes(StandardCharsets.UTF_8),
+                            baseline.getBytes(StandardCharsets.UTF_8), queryContents.getBytes(StandardCharsets.UTF_8)),
+                    "Resolve linked SPARQL query changes",
+                    List.of("Notebook cell", "Last synchronized", queryFile.getName()),
+                    result -> {
+                        try {
+                            if (result == MergeResult.CANCEL) {
+                                linkedQueryFiles.markConflict(queryPath);
+                                showError("Linked query conflict remains unresolved: " + queryPath);
+                                activeMerges.remove(queryPath);
+                                return;
+                            }
+                            String mergedContents = requestHolder[0].getOutputContent().getDocument().getText();
+                            String currentQueryContents = queryDocument.getText();
+                            if ((!currentQueryContents.equals(queryContents)
+                                    && !currentQueryContents.equals(mergedContents))
+                                    || cells.stream().anyMatch(cell -> !cell.value().equals(notebookContents))) {
+                                linkedQueryFiles.markConflict(queryPath);
+                                showError("A linked document changed while the merge was open; both versions were left intact.");
+                                activeMerges.remove(queryPath);
+                                return;
+                            }
+                            if (!currentQueryContents.equals(mergedContents)
+                                    && !setDocumentText(queryDocument, mergedContents)) {
+                                linkedQueryFiles.markConflict(queryPath);
+                                activeMerges.remove(queryPath);
+                                return;
+                            }
+                            cells.forEach(cell -> cell.setValue(mergedContents));
+                            rebuildCells();
+                            writeNotebookDocument(
+                                    () -> {
+                                        if (!queryDocument.getText().equals(mergedContents)) {
+                                            linkedQueryFiles.markConflict(queryPath);
+                                            activeMerges.remove(queryPath);
+                                            ApplicationManager.getApplication().invokeLater(
+                                                    this::synchronizeNotebookChanges,
+                                                    ModalityState.defaultModalityState());
+                                            return;
+                                        }
+                                        linkedQueryFiles.markSynchronized(queryPath, mergedContents);
+                                        activeMerges.remove(queryPath);
+                                        clearMessage();
+                                    },
+                                    () -> activeMerges.remove(queryPath));
+                        } catch (RuntimeException e) {
+                            activeMerges.remove(queryPath);
+                            linkedQueryFiles.markConflict(queryPath);
+                            showError("Could not apply linked query merge: " + e.getMessage());
+                        }
+                    });
+            requestHolder[0] = request;
+            DiffManager.getInstance().showMerge(project, request);
+        } catch (Exception e) {
+            activeMerges.remove(queryPath);
+            linkedQueryFiles.markConflict(queryPath);
+            showError("Could not open the linked query merge dialog: " + e.getMessage());
+        }
+    }
+
+    private boolean setDocumentText(Document target, String contents) {
+        if (target.getText().equals(contents)) {
+            return true;
+        }
+        VirtualFile targetFile = FileDocumentManager.getInstance().getFile(target);
+        if (targetFile == null || !targetFile.isValid() || !targetFile.isWritable()) {
+            showError("Cannot update the linked query document because its file is unavailable or read-only.");
+            return false;
+        }
+        boolean wasModified = target == document && isModified();
+        synchronizingDocuments.add(target);
+        try {
+            WriteCommandAction.runWriteCommandAction(project, () -> target.setText(contents));
+            if (target == document) {
+                fireModifiedChange(wasModified);
+            }
+            return true;
+        } catch (RuntimeException e) {
+            showError("Could not update a linked document: " + e.getMessage());
+            return false;
+        } finally {
+            synchronizingDocuments.remove(target);
+        }
+    }
+
+    private List<NotebookCell> linkedCells(Path queryPath) {
+        if (notebook == null) {
+            return List.of();
+        }
+        List<NotebookCell> cells = new ArrayList<>();
+        for (NotebookCell cell : notebook.cells()) {
+            if (cell.linkedFile() == null) {
+                continue;
+            }
+            try {
+                if (linkedQueryPath(cell).equals(queryPath)) {
+                    cells.add(cell);
+                }
+            } catch (IOException e) {
+                showError("Could not resolve a linked query file: " + e.getMessage());
+            }
+        }
+        return cells;
+    }
+
+    private Path linkedQueryPath(NotebookCell cell) throws IOException {
+        Path linkedPath = Path.of(cell.linkedFile());
+        Path resolved = linkedPath.isAbsolute() ? linkedPath : file.toNioPath().getParent().resolve(linkedPath);
+        return resolved.toAbsolutePath().normalize();
+    }
+
+    private void linkCell(NotebookCell cell) {
+        FileChooserDescriptor descriptor = new FileChooserDescriptor(true, false, false, false, false, false)
+                .withTitle("Link Query File")
+                .withDescription("Select an existing .sparql or .rq file")
+                .withFileFilter(candidate -> candidate.isDirectory()
+                        || isQueryFile(candidate.getName()));
+        VirtualFile selectedFile = FileChooser.chooseFile(descriptor, project, file.getParent());
+        if (selectedFile == null) {
+            return;
+        }
+        linkCell(cell, selectedFile.toNioPath());
+    }
+
+    private TransferHandler queryFileTransferHandler(NotebookCell cell) {
+        return new TransferHandler() {
+            @Override
+            public boolean canImport(TransferSupport support) {
+                return support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)
+                        || support.getComponent() instanceof JTextArea
+                        && support.isDataFlavorSupported(DataFlavor.stringFlavor);
+            }
+
+            @Override
+            public boolean importData(TransferSupport support) {
+                if (!canImport(support)) {
+                    return false;
+                }
+                try {
+                    if (support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                        Object transferData = support.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
+                        if (!(transferData instanceof List<?> files) || files.size() != 1
+                                || !(files.get(0) instanceof File droppedFile)) {
+                            return false;
+                        }
+                        linkCell(cell, droppedFile.toPath());
+                        return true;
+                    }
+                    JTextArea textArea = (JTextArea) support.getComponent();
+                    String text = (String) support.getTransferable().getTransferData(DataFlavor.stringFlavor);
+                    textArea.replaceSelection(text);
+                    return true;
+                } catch (UnsupportedFlavorException | IOException e) {
+                    showError("Could not import dropped content: " + e.getMessage());
+                    return false;
+                }
+            }
+
+            @Override
+            protected Transferable createTransferable(JComponent component) {
+                if (component instanceof JTextArea textArea && textArea.getSelectedText() != null) {
+                    return new StringSelection(textArea.getSelectedText());
+                }
+                return null;
+            }
+
+            @Override
+            public int getSourceActions(JComponent component) {
+                return component instanceof JTextArea ? COPY_OR_MOVE : NONE;
+            }
+
+            @Override
+            protected void exportDone(JComponent component, Transferable transferable, int action) {
+                if (action == MOVE && component instanceof JTextArea textArea) {
+                    textArea.replaceSelection("");
+                }
+            }
+        };
+    }
+
+    private void linkCell(NotebookCell cell, Path queryFile) {
         if (!cell.value().isEmpty() && Messages.showYesNoDialog(project,
                 "Linking replaces the cell text with the query file contents. Continue?",
                 "Link Query File", null) != Messages.YES) {
@@ -242,7 +601,9 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         }
         try {
             boolean wasModified = isModified();
-            linkedQueryFiles.attach(cell, file.toNioPath(), path);
+            String linkedPath = LinkedQueryFiles.referenceFor(file.toNioPath(), queryFile);
+            linkedQueryFiles.attach(cell, file.toNioPath(), linkedPath);
+            refreshLinkedDocumentListeners();
             writeNotebookDocument();
             rebuildCells();
             fireModifiedChange(wasModified);
@@ -251,9 +612,15 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         }
     }
 
+    private static boolean isQueryFile(String fileName) {
+        String lowerCaseName = fileName.toLowerCase(Locale.ROOT);
+        return lowerCaseName.endsWith(".sparql") || lowerCaseName.endsWith(".rq");
+    }
+
     private void unlinkCell(NotebookCell cell) {
         boolean wasModified = isModified();
         cell.setLinkedFile(null);
+        refreshLinkedDocumentListeners();
         writeNotebookDocument();
         rebuildCells();
         fireModifiedChange(wasModified);
@@ -276,6 +643,7 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         }
         boolean wasModified = isModified();
         notebook.removeCell(index);
+        refreshLinkedDocumentListeners();
         rebuildCells();
         writeNotebookDocument();
         fireModifiedChange(wasModified);
@@ -293,10 +661,21 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
     }
 
     private void writeNotebookDocument() {
+        writeNotebookDocument(null, null);
+    }
+
+    private void writeNotebookDocument(Runnable afterUpdate) {
+        writeNotebookDocument(afterUpdate, null);
+    }
+
+    private void writeNotebookDocument(Runnable afterUpdate, Runnable afterSkipped) {
         String serialized = serializer.serialize(notebook);
         long version = externalChangeVersion.get();
         ApplicationManager.getApplication().invokeLater(() -> {
             if (disposed || project.isDisposed() || !file.isValid() || version != externalChangeVersion.get()) {
+                if (afterSkipped != null) {
+                    afterSkipped.run();
+                }
                 return;
             }
             boolean wasModified = isModified();
@@ -308,6 +687,9 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
             }
             clearMessage();
             fireModifiedChange(wasModified);
+            if (afterUpdate != null) {
+                afterUpdate.run();
+            }
         }, ModalityState.defaultModalityState());
     }
 
@@ -357,19 +739,6 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         }
     }
 
-    List<Path> saveLinkedFiles() throws IOException {
-        if (notebook == null) {
-            return List.of();
-        }
-        List<Path> recoveryFiles = linkedQueryFiles.save(notebook, file.toNioPath());
-        for (Path recoveryFile : recoveryFiles) {
-            VirtualFile parent = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(recoveryFile.getParent());
-            if (parent != null) {
-                parent.refresh(false, false);
-            }
-        }
-        return recoveryFiles;
-    }
 
     private void showError(String text) {
         message.setText(text);
@@ -449,6 +818,9 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
     public void dispose() {
         disposed = true;
         document.removeDocumentListener(documentListener);
+        linkedDocumentListeners.forEach((linkedDocument, listener) -> linkedDocument.removeDocumentListener(listener));
+        linkedDocumentListeners.clear();
+        linkedDocuments.clear();
     }
 
     private enum NotebookEditorState implements FileEditorState {

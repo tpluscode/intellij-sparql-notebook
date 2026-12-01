@@ -28,12 +28,14 @@ pinned notebook format and behavior this plugin targets.
 Open a `.sparqlbook` file to use the notebook editor. Add Markdown or SPARQL
 cells, edit their contents, reorder or remove them, then save with the IDE's
 normal save command. Linked `.sparql` and `.rq` files are loaded relative to the
-notebook (or from an absolute path); use **Link query** to attach an existing file.
-Linked query files are never overwritten by notebook saves. Edited linked cells
-are preserved in uniquely named `sparql-notebook-recovery-*` files beside their
-linked files, and the editor reports their paths; reconcile those copies manually.
-This also preserves edits when the original linked file changes, is replaced, is
-deleted, or is a symbolic link. **Export Markdown** writes a same-basename `.md`
+notebook (or from an absolute path); **Link query** opens a file picker starting
+at the notebook's directory, and you can also drop a query file onto a SPARQL cell.
+Edits synchronize between linked query files and notebook cells through their IDE
+documents. If both sides changed since the last synchronization—or they differ
+when reopened—the IDE merge dialog lets you resolve the conflict; canceling leaves
+both versions intact. Multiple cells linked to the same query must have identical
+contents before they can synchronize. Save the notebook and query documents with
+the IDE's normal save command. **Export Markdown** writes a same-basename `.md`
 file beside the notebook; replacing an existing export requires confirmation and
 is blocked if that file has unsaved IDE edits. Invalid notebook JSON is reported
 without replacing its contents; use the adjacent raw-text editor tab to inspect

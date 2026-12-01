@@ -8,7 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -70,7 +70,7 @@ class NotebookModelTest {
     }
 
     @Test
-    void loadsAndSavesLinkedQueryFilesRelativeToNotebook() throws IOException {
+    void loadsLinkedQueryFilesWithoutReplacingDivergentNotebookContents() throws IOException {
         Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
         Path queryFile = temporaryDirectory.resolve("queries/query.rq");
         Files.createDirectories(queryFile.getParent());
@@ -79,12 +79,11 @@ class NotebookModelTest {
         LinkedQueryFiles linkedFiles = new LinkedQueryFiles();
 
         linkedFiles.load(notebook, notebookFile);
-        notebook.cells().get(0).setValue("ASK { ?s ?p ?o }");
-        linkedFiles.save(notebook, notebookFile);
 
+        assertEquals("outdated notebook copy", notebook.cells().get(0).value());
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, Files.readString(queryFile)));
         assertEquals("SELECT * WHERE { ?s ?p ?o }", Files.readString(queryFile));
-        assertEquals(1, recoveryFiles().size());
-        assertEquals("ASK { ?s ?p ?o }", Files.readString(recoveryFiles().get(0)));
     }
 
     @Test
@@ -102,7 +101,33 @@ class NotebookModelTest {
     }
 
     @Test
-    void preservesNotebookEditsWhenLinkedFileChangesIsDeletedOrReplaced() throws IOException {
+    void storesNotebookRelativeReferencesForNearbyQueriesAndAbsoluteReferencesOtherwise() {
+        Path notebookFile = temporaryDirectory.resolve("notebooks/notebook.sparqlbook");
+        Path nearbyQuery = temporaryDirectory.resolve("notebooks/queries/query.rq");
+        Path outsideQuery = temporaryDirectory.resolve("external/query.rq");
+
+        assertEquals(Path.of("queries", "query.rq").toString(),
+                LinkedQueryFiles.referenceFor(notebookFile, nearbyQuery));
+        assertEquals(outsideQuery.toAbsolutePath().normalize().toString(),
+                LinkedQueryFiles.referenceFor(notebookFile, outsideQuery));
+    }
+
+    @Test
+    void rejectsUnsupportedLinkExtensionsWithoutChangingCell() throws IOException {
+        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
+        Path textFile = temporaryDirectory.resolve("query.txt");
+        Files.writeString(textFile, "SELECT * WHERE {}");
+        NotebookCell cell = NotebookCell.sparql("original");
+
+        assertThrows(LinkedFileConflictException.class,
+                () -> new LinkedQueryFiles().attach(cell, notebookFile, "query.txt"));
+
+        assertEquals("original", cell.value());
+        assertNull(cell.linkedFile());
+    }
+
+    @Test
+    void detectsOneSidedAndConcurrentChangesWithoutWritingEitherSide() throws IOException {
         Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
         Path queryFile = temporaryDirectory.resolve("query.rq");
         Files.writeString(queryFile, "SELECT * WHERE {}");
@@ -111,40 +136,32 @@ class NotebookModelTest {
         linkedFiles.load(notebook, notebookFile);
         notebook.cells().get(0).setValue("ASK {}");
 
-        Files.writeString(queryFile, "external edit");
-        assertDoesNotThrow(() -> linkedFiles.save(notebook, notebookFile));
-        assertEquals("external edit", Files.readString(queryFile));
-        assertEquals("ASK {}", Files.readString(recoveryFiles().get(0)));
+        assertEquals(LinkedQueryFiles.SyncAction.NOTEBOOK_TO_QUERY,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "SELECT * WHERE {}"));
 
-        Files.delete(queryFile);
-        notebook.cells().get(0).setValue("SELECT * WHERE { ?s ?p ?o }");
-        assertDoesNotThrow(() -> linkedFiles.save(notebook, notebookFile));
-        assertTrue(Files.notExists(queryFile));
-        assertEquals(2, recoveryFiles().size());
+        assertEquals("SELECT * WHERE {}", Files.readString(queryFile));
+        linkedFiles.markSynchronized(queryFile, "ASK {}");
+        assertEquals(LinkedQueryFiles.SyncAction.UNCHANGED,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "ASK {}"));
 
-        Files.writeString(queryFile, "replacement");
-        notebook.cells().get(0).setValue("CONSTRUCT {} WHERE {}");
-        assertDoesNotThrow(() -> linkedFiles.save(notebook, notebookFile));
-        assertEquals("replacement", Files.readString(queryFile));
-        assertEquals(3, recoveryFiles().size());
+        notebook.cells().get(0).setValue("SELECT * WHERE {}");
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "CONSTRUCT {} WHERE {}"));
+        assertEquals("SELECT * WHERE {}", Files.readString(queryFile));
     }
 
     @Test
-    void doesNotReplaceLinkedSymbolicLinks() throws IOException {
+    void detectsQueryOnlyChangesForSynchronizationBackToNotebook() throws IOException {
         Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
-        Path target = temporaryDirectory.resolve("target.rq");
-        Path link = temporaryDirectory.resolve("link.rq");
-        Files.writeString(target, "ASK {}");
-        Files.createSymbolicLink(link, target);
-        Notebook notebook = linkedNotebook("link.rq", "");
+        Path queryFile = temporaryDirectory.resolve("query.rq");
+        Files.writeString(queryFile, "ASK {}");
+        Notebook notebook = linkedNotebook("query.rq", "ASK {}");
         LinkedQueryFiles links = new LinkedQueryFiles();
         links.load(notebook, notebookFile);
-        notebook.cells().get(0).setValue("SELECT * WHERE {}");
 
-        assertDoesNotThrow(() -> links.save(notebook, notebookFile));
-        assertTrue(Files.isSymbolicLink(link));
-        assertEquals("ASK {}", Files.readString(target));
-        assertEquals("SELECT * WHERE {}", Files.readString(recoveryFiles().get(0)));
+        assertEquals(LinkedQueryFiles.SyncAction.QUERY_TO_NOTEBOOK,
+                links.decide(notebook.cells().get(0), notebookFile, "SELECT * WHERE {}"));
+        assertEquals("ASK {}", notebook.cells().get(0).value());
     }
 
     @Test
@@ -164,55 +181,85 @@ class NotebookModelTest {
     }
 
     @Test
-    void loadsEveryIdenticalLinkedCell() throws IOException {
+    void preservesNotebookCellsWhenMultipleCellsShareALinkedFile() throws IOException {
         Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
         Files.writeString(temporaryDirectory.resolve("same.rq"), "ASK {}");
         Notebook notebook = Notebook.empty();
         notebook.addCell(linkedCell("same.rq", "previous"));
         notebook.addCell(linkedCell("same.rq", "previous"));
 
-        new LinkedQueryFiles().load(notebook, notebookFile);
-
-        assertEquals("ASK {}", notebook.cells().get(0).value());
-        assertEquals("ASK {}", notebook.cells().get(1).value());
+        LinkedQueryFiles links = new LinkedQueryFiles();
+        links.load(notebook, notebookFile);
+        assertEquals("previous", notebook.cells().get(0).value());
+        assertEquals("previous", notebook.cells().get(1).value());
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                links.decide(notebook.cells().get(0), notebookFile, "ASK {}"));
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                links.decide(notebook.cells().get(1), notebookFile, "ASK {}"));
     }
 
     @Test
-    void savesOnlyOneRecoveryCopyForIdenticalLinkedCellsAndDoesNotDuplicateOnRepeatedSaves() throws IOException {
+    void recordsSynchronizedContentsWithoutCreatingRecoveryFiles() throws IOException {
         Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
         Path queryFile = temporaryDirectory.resolve("same.rq");
         Files.writeString(queryFile, "ASK {}");
-        Notebook notebook = Notebook.empty();
-        notebook.addCell(linkedCell("same.rq", "previous"));
-        notebook.addCell(linkedCell("same.rq", "previous"));
+        Notebook notebook = linkedNotebook("same.rq", "ASK {}");
         LinkedQueryFiles linkedFiles = new LinkedQueryFiles();
         linkedFiles.load(notebook, notebookFile);
-        notebook.cells().forEach(cell -> cell.setValue("SELECT * WHERE {}"));
 
-        linkedFiles.save(notebook, notebookFile);
-        linkedFiles.save(notebook, notebookFile);
-
-        assertEquals("ASK {}", Files.readString(queryFile));
-        assertEquals(1, recoveryFiles().size());
-        assertEquals("SELECT * WHERE {}", Files.readString(recoveryFiles().get(0)));
-    }
-
-    @Test
-    void rejectsConflictingEditsForDuplicateLinkedPathsWithoutCreatingRecoveryFiles() throws IOException {
-        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
-        Path queryFile = temporaryDirectory.resolve("same.rq");
-        Files.writeString(queryFile, "ASK {}");
-        Notebook notebook = Notebook.empty();
-        notebook.addCell(linkedCell("same.rq", "first"));
-        notebook.addCell(linkedCell("same.rq", "second"));
-        LinkedQueryFiles linkedFiles = new LinkedQueryFiles();
-        linkedFiles.load(notebook, notebookFile);
         notebook.cells().get(0).setValue("SELECT * WHERE {}");
-        notebook.cells().get(1).setValue("CONSTRUCT {} WHERE {}");
+        Files.writeString(queryFile, "SELECT * WHERE {}");
+        linkedFiles.markSynchronized(queryFile, "SELECT * WHERE {}");
+        linkedFiles.markSynchronized(queryFile, "SELECT * WHERE {}");
 
-        assertThrows(LinkedFileConflictException.class, () -> linkedFiles.save(notebook, notebookFile));
+        assertEquals("SELECT * WHERE {}", Files.readString(queryFile));
+        assertTrue(recoveryFiles().isEmpty());
+        assertEquals(LinkedQueryFiles.SyncAction.UNCHANGED,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "SELECT * WHERE {}"));
+    }
 
-        assertEquals("ASK {}", Files.readString(queryFile));
+    @Test
+    void keepsUnresolvedConflictsUntilExplicitlySynchronized() throws IOException {
+        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
+        Path queryFile = temporaryDirectory.resolve("query.rq");
+        Files.writeString(queryFile, "query side");
+        Notebook notebook = linkedNotebook("query.rq", "notebook side");
+        LinkedQueryFiles linkedFiles = new LinkedQueryFiles();
+        linkedFiles.load(notebook, notebookFile);
+
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "query side"));
+        assertEquals("notebook side", notebook.cells().get(0).value());
+        assertEquals("query side", Files.readString(queryFile));
+        linkedFiles.markConflict(queryFile);
+        assertEquals(LinkedQueryFiles.SyncAction.MERGE,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "query side"));
+        assertEquals("notebook side", notebook.cells().get(0).value());
+        assertEquals("query side", Files.readString(queryFile));
+
+        notebook.cells().get(0).setValue("merged result");
+        linkedFiles.markSynchronized(queryFile, "merged result");
+        assertEquals(LinkedQueryFiles.SyncAction.UNCHANGED,
+                linkedFiles.decide(notebook.cells().get(0), notebookFile, "merged result"));
+    }
+
+    @Test
+    void doesNotWriteThroughLinkedSymbolicFiles() throws IOException {
+        Path notebookFile = temporaryDirectory.resolve("notebook.sparqlbook");
+        Path targetFile = temporaryDirectory.resolve("target.rq");
+        Path linkedFile = temporaryDirectory.resolve("linked.rq");
+        Files.writeString(targetFile, "ASK {}");
+        Files.createSymbolicLink(linkedFile, targetFile);
+        Notebook notebook = linkedNotebook("linked.rq", "ASK {}");
+        LinkedQueryFiles links = new LinkedQueryFiles();
+        links.load(notebook, notebookFile);
+
+        Files.writeString(targetFile, "SELECT * WHERE {}");
+
+        assertEquals(LinkedQueryFiles.SyncAction.QUERY_TO_NOTEBOOK,
+                links.decide(notebook.cells().get(0), notebookFile, Files.readString(linkedFile)));
+        assertTrue(Files.isSymbolicLink(linkedFile));
+        assertEquals("SELECT * WHERE {}", Files.readString(targetFile));
         assertTrue(recoveryFiles().isEmpty());
     }
 

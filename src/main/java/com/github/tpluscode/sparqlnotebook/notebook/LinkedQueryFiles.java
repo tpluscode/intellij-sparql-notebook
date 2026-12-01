@@ -5,16 +5,32 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 public final class LinkedQueryFiles {
-    private final Map<Path, String> originalContents = new LinkedHashMap<>();
-    private final Map<RecoveryKey, Path> recoveryFiles = new LinkedHashMap<>();
+    private final Map<Path, String> synchronizedContents = new LinkedHashMap<>();
+    private final Set<Path> unresolvedConflicts = new HashSet<>();
+
+    public enum SyncAction {
+        UNCHANGED,
+        NOTEBOOK_TO_QUERY,
+        QUERY_TO_NOTEBOOK,
+        MERGE
+    }
+
+    public static String referenceFor(Path notebookFile, Path queryFile) {
+        Path notebookDirectory = notebookFile.toAbsolutePath().normalize().getParent();
+        Path absoluteQueryFile = queryFile.toAbsolutePath().normalize();
+        return absoluteQueryFile.startsWith(notebookDirectory)
+                ? notebookDirectory.relativize(absoluteQueryFile).toString()
+                : absoluteQueryFile.toString();
+    }
 
     public void attach(NotebookCell cell, Path notebookFile, String linkedFile) throws IOException {
         Path queryFile = resolve(notebookFile.toAbsolutePath().normalize(), linkedFile);
@@ -22,11 +38,12 @@ public final class LinkedQueryFiles {
             throw new LinkedFileConflictException("Linked query file is missing: " + queryFile);
         }
         String contents = Files.readString(queryFile);
-        String known = originalContents.get(queryFile);
+        String known = synchronizedContents.get(queryFile);
         if (known != null && !known.equals(contents)) {
             throw new LinkedFileConflictException("Linked query file changed outside the notebook: " + queryFile);
         }
-        originalContents.put(queryFile, contents);
+        synchronizedContents.put(queryFile, contents);
+        unresolvedConflicts.remove(queryFile);
         cell.setLinkedFile(linkedFile);
         cell.setValue(contents);
     }
@@ -34,7 +51,7 @@ public final class LinkedQueryFiles {
     public void load(Notebook notebook, Path notebookFile) throws IOException {
         Path notebookPath = notebookFile.toAbsolutePath().normalize();
         Map<Path, String> loaded = new LinkedHashMap<>();
-        Map<NotebookCell, String> cellContents = new IdentityHashMap<>();
+        Map<NotebookCell, Path> cellPaths = new IdentityHashMap<>();
         for (NotebookCell cell : notebook.cells()) {
             String linkedFile = cell.linkedFile();
             if (linkedFile == null) {
@@ -45,76 +62,58 @@ public final class LinkedQueryFiles {
                 throw new LinkedFileConflictException("Linked query file is missing: " + queryFile);
             }
             String contents = Files.readString(queryFile);
-            loaded.put(queryFile, contents);
-            cellContents.put(cell, contents);
+            String previous = loaded.putIfAbsent(queryFile, contents);
+            if (previous != null && !previous.equals(contents)) {
+                throw new LinkedFileConflictException("Linked query file changed while loading: " + queryFile);
+            }
+            cellPaths.put(cell, queryFile);
         }
-        for (Map.Entry<NotebookCell, String> entry : cellContents.entrySet()) {
-            entry.getKey().setValue(entry.getValue());
+        synchronizedContents.clear();
+        synchronizedContents.putAll(loaded);
+        unresolvedConflicts.clear();
+        for (Map.Entry<NotebookCell, Path> entry : cellPaths.entrySet()) {
+            Path queryFile = entry.getValue();
+            if (!Objects.equals(entry.getKey().value(), loaded.get(queryFile))) {
+                unresolvedConflicts.add(queryFile);
+                synchronizedContents.remove(queryFile);
+            }
         }
-        originalContents.clear();
-        originalContents.putAll(loaded);
     }
 
-    public List<Path> save(Notebook notebook, Path notebookFile) throws IOException {
+    public SyncAction decide(NotebookCell cell, Path notebookFile, String queryContents) throws IOException {
         Path notebookPath = notebookFile.toAbsolutePath().normalize();
-        Map<Path, String> requestedContents = new LinkedHashMap<>();
-        for (NotebookCell cell : notebook.cells()) {
-            String linkedFile = cell.linkedFile();
-            if (linkedFile == null) {
-                continue;
-            }
-            Path queryFile = resolve(notebookPath, linkedFile);
-            String original = originalContents.get(queryFile);
-            if (original == null) {
-                throw new LinkedFileConflictException("Linked query file was not loaded: " + queryFile);
-            }
-            String previous = requestedContents.putIfAbsent(queryFile, cell.value());
-            if (previous != null && !previous.equals(cell.value())) {
-                throw new LinkedFileConflictException("Multiple cells have conflicting content for " + queryFile);
-            }
+        if (cell.linkedFile() == null) {
+            return SyncAction.UNCHANGED;
+        }
+        Path queryFile = resolve(notebookPath, cell.linkedFile());
+        String baseline = synchronizedContents.get(queryFile);
+        if (baseline == null || unresolvedConflicts.contains(queryFile)) {
+            return cell.value().equals(queryContents) ? SyncAction.UNCHANGED : SyncAction.MERGE;
         }
 
-        List<Path> createdRecoveryFiles = new ArrayList<>();
-        for (Map.Entry<Path, String> entry : requestedContents.entrySet()) {
-            Path queryFile = entry.getKey();
-            String original = originalContents.get(queryFile);
-            if (!entry.getValue().equals(original)) {
-                RecoveryKey key = new RecoveryKey(queryFile, entry.getValue());
-                Path recoveryFile = recoveryFiles.get(key);
-                if (recoveryFile == null || !isRecoveryCopy(recoveryFile, entry.getValue())) {
-                    recoveryFile = createRecoveryFile(queryFile, entry.getValue());
-                    recoveryFiles.put(key, recoveryFile);
-                    createdRecoveryFiles.add(recoveryFile);
-                }
-            }
+        boolean notebookChanged = !cell.value().equals(baseline);
+        boolean queryChanged = !queryContents.equals(baseline);
+        if (!notebookChanged && !queryChanged) {
+            return SyncAction.UNCHANGED;
         }
-
-        return List.copyOf(createdRecoveryFiles);
-    }
-
-    private static boolean isRecoveryCopy(Path recoveryFile, String contents) throws IOException {
-        return Files.isRegularFile(recoveryFile, LinkOption.NOFOLLOW_LINKS)
-                && Files.readString(recoveryFile).equals(contents);
-    }
-
-    private static Path createRecoveryFile(Path linkedFile, String contents) throws IOException {
-        String fileName = linkedFile.getFileName().toString();
-        String extension = fileName.substring(fileName.lastIndexOf('.'));
-        Path recoveryFile = Files.createTempFile(linkedFile.getParent(), "sparql-notebook-recovery-", extension);
-        try {
-            Files.writeString(recoveryFile, contents);
-            return recoveryFile;
-        } catch (IOException e) {
-            try {
-                Files.deleteIfExists(recoveryFile);
-            } catch (IOException cleanupError) {
-                e.addSuppressed(cleanupError);
-            }
-            throw e;
+        if (notebookChanged && queryChanged) {
+            return cell.value().equals(queryContents) ? SyncAction.UNCHANGED : SyncAction.MERGE;
         }
+        return notebookChanged ? SyncAction.NOTEBOOK_TO_QUERY : SyncAction.QUERY_TO_NOTEBOOK;
     }
 
-    private record RecoveryKey(Path linkedFile, String contents) {
+    public void markSynchronized(Path queryFile, String contents) {
+        Path normalizedPath = queryFile.toAbsolutePath().normalize();
+        synchronizedContents.put(normalizedPath, contents);
+        unresolvedConflicts.remove(normalizedPath);
+    }
+
+    public String synchronizedContents(Path queryFile) {
+        return synchronizedContents.get(queryFile.toAbsolutePath().normalize());
+    }
+
+    public void markConflict(Path queryFile) {
+        unresolvedConflicts.add(queryFile.toAbsolutePath().normalize());
     }
 
     private static Path resolve(Path notebookFile, String linkedFile) throws IOException {
@@ -130,7 +129,9 @@ public final class LinkedQueryFiles {
                 throw new LinkedFileConflictException("Linked query file must end in .sparql or .rq: " + linkedFile);
             }
             if (resolved.equals(notebookFile)
-                    || Files.exists(resolved) && Files.exists(notebookFile) && Files.isSameFile(resolved, notebookFile)) {
+                    || Files.exists(resolved, LinkOption.NOFOLLOW_LINKS)
+                    && Files.exists(notebookFile, LinkOption.NOFOLLOW_LINKS)
+                    && Files.isSameFile(resolved, notebookFile)) {
                 throw new LinkedFileConflictException("A notebook cannot be its own linked query file");
             }
             return resolved;
