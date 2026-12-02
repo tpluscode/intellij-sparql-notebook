@@ -34,7 +34,10 @@ top-level fields.
 - File paths may be relative to the notebook or absolute and support glob
   patterns. The file backend reads `.ttl`, `.nt`, `.rdf`, `.trig`, and `.nq`;
   its query handlers support `SELECT`, `ASK`, `CONSTRUCT`, and `DESCRIBE`, not
-  updates.
+  updates. It loads all local files selected by a cell into one store, retains
+  named graphs from dataset syntaxes, returns SELECT/ASK as SPARQL Results JSON
+  and CONSTRUCT/DESCRIBE as Turtle, and supports a
+  `# [use_default_graph_as_union=true]` query option.
 - Notebook-managed endpoint configuration has distinct query and optional
   update URLs and credentials. Update queries use the configured update
   endpoint; ordinary queries use the query endpoint. Upstream stores password
