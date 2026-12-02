@@ -18,6 +18,11 @@ public final class RemoteConnectionCredentials {
         setPassword(connectionId, null);
     }
 
+    public String getPassword(String connectionId) {
+        Credentials credentials = PasswordSafe.getInstance().get(attributes(connectionId));
+        return credentials == null ? null : credentials.getPasswordAsString();
+    }
+
     public static String serviceNameFor(String connectionId) {
         return SERVICE_PREFIX + Objects.requireNonNull(connectionId, "connectionId");
     }

@@ -53,7 +53,12 @@ Configure remote connections under **Settings | Tools | SPARQL Notebook**. Each
 connection has a required HTTP(S) query endpoint, an optional update endpoint,
 and an optional username. Passwords are stored in the IDE Password Safe, keyed
 by a stable connection ID; endpoint URLs containing credentials are rejected.
-Remote query and update execution are not available yet.
+**Test Connection** sends a non-mutating `ASK {}` request to the query endpoint,
+using the current form values and pending or saved credentials. A valid `false`
+ASK result still means the endpoint responded successfully; the update endpoint
+is not tested. Redirects are not followed to avoid forwarding credentials to a
+different URL. Use HTTPS when sending credentials; plain HTTP does not encrypt
+them in transit. Notebook query and update execution are not available yet.
 
 ## License
 

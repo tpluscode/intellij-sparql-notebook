@@ -1,12 +1,14 @@
 package com.github.tpluscode.sparqlnotebook.connection;
 
+import com.github.tpluscode.sparqlnotebook.execution.RemoteSparqlClient;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.options.Configurable;
 import com.intellij.openapi.options.ConfigurationException;
-import com.intellij.openapi.application.ApplicationManager;
 import org.jetbrains.annotations.Nls;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.BorderFactory;
+import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComponent;
@@ -17,13 +19,13 @@ import javax.swing.JPasswordField;
 import javax.swing.JScrollPane;
 import javax.swing.JTextField;
 import javax.swing.ListSelectionModel;
-import javax.swing.DefaultListModel;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.GridLayout;
 import java.awt.Insets;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -32,11 +34,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Future;
 
 public final class RemoteConnectionsConfigurable implements Configurable {
     private final RemoteConnectionSettings settings = ApplicationManager.getApplication()
             .getService(RemoteConnectionSettings.class);
     private final RemoteConnectionCredentials credentials = new RemoteConnectionCredentials();
+    private final RemoteSparqlClient sparqlClient = new RemoteSparqlClient();
     private final DefaultListModel<ConnectionDraft> connectionsModel = new DefaultListModel<>();
     private final Map<String, char[]> pendingPasswords = new HashMap<>();
     private final Set<String> clearCredentialIds = new HashSet<>();
@@ -49,8 +53,12 @@ public final class RemoteConnectionsConfigurable implements Configurable {
     private JTextField usernameField;
     private JPasswordField passwordField;
     private JCheckBox clearPasswordCheckBox;
+    private JButton testConnectionButton;
+    private JLabel testStatusLabel;
     private ConnectionDraft selectedDraft;
     private List<RemoteConnection> originalConnections = List.of();
+    private Future<?> activeTest;
+    private long testGeneration;
     private boolean loading;
 
     @Override
@@ -78,7 +86,8 @@ public final class RemoteConnectionsConfigurable implements Configurable {
             root.add(createDetailsPanel(), BorderLayout.CENTER);
 
             connectionList.addListSelectionListener(event -> {
-                if (!event.getValueIsAdjusting() && !loading) {
+                if (!event.getValueIsAdjusting() && !loading && root != null && connectionList != null) {
+                    cancelActiveTest();
                     captureSelectedDraft();
                     selectedDraft = connectionList.getSelectedValue();
                     showSelectedDraft();
@@ -86,6 +95,7 @@ public final class RemoteConnectionsConfigurable implements Configurable {
             });
             addButton.addActionListener(event -> addConnection());
             removeButton.addActionListener(event -> removeSelectedConnection());
+            testConnectionButton.addActionListener(event -> testSelectedConnection());
             loadSettings();
         }
         return root;
@@ -152,7 +162,11 @@ public final class RemoteConnectionsConfigurable implements Configurable {
 
     @Override
     public void disposeUIResources() {
+        loading = true;
+        cancelActiveTest();
         clearPendingPasswords();
+        connectionsModel.clear();
+        selectedDraft = null;
         root = null;
         connectionList = null;
         nameField = null;
@@ -161,8 +175,9 @@ public final class RemoteConnectionsConfigurable implements Configurable {
         usernameField = null;
         passwordField = null;
         clearPasswordCheckBox = null;
-        selectedDraft = null;
-        connectionsModel.clear();
+        testConnectionButton = null;
+        testStatusLabel = null;
+        loading = false;
     }
 
     private JPanel createDetailsPanel() {
@@ -172,6 +187,8 @@ public final class RemoteConnectionsConfigurable implements Configurable {
         usernameField = new JTextField();
         passwordField = new JPasswordField();
         clearPasswordCheckBox = new JCheckBox("Remove saved password");
+        testConnectionButton = new JButton("Test Connection");
+        testStatusLabel = new JLabel(" ");
 
         JPanel details = new JPanel(new GridBagLayout());
         details.setBorder(BorderFactory.createTitledBorder("Remote connection"));
@@ -191,9 +208,19 @@ public final class RemoteConnectionsConfigurable implements Configurable {
         noteConstraints.insets = new Insets(8, 8, 4, 8);
         details.add(new JLabel("<html>Passwords are stored securely. Leave blank to keep the saved password.</html>"),
                 noteConstraints);
+        JPanel testPanel = new JPanel(new BorderLayout(8, 0));
+        testPanel.add(testConnectionButton, BorderLayout.WEST);
+        testPanel.add(testStatusLabel, BorderLayout.CENTER);
+        GridBagConstraints testConstraints = new GridBagConstraints();
+        testConstraints.gridx = 0;
+        testConstraints.gridy = 6;
+        testConstraints.gridwidth = 2;
+        testConstraints.anchor = GridBagConstraints.LINE_START;
+        testConstraints.insets = new Insets(8, 8, 4, 8);
+        details.add(testPanel, testConstraints);
         GridBagConstraints fillerConstraints = new GridBagConstraints();
         fillerConstraints.gridx = 0;
-        fillerConstraints.gridy = 6;
+        fillerConstraints.gridy = 7;
         fillerConstraints.gridwidth = 2;
         fillerConstraints.weighty = 1;
         fillerConstraints.fill = GridBagConstraints.VERTICAL;
@@ -219,6 +246,7 @@ public final class RemoteConnectionsConfigurable implements Configurable {
     }
 
     private void loadSettings() {
+        cancelActiveTest();
         loading = true;
         clearPendingPasswords();
         originalConnections = settings.getConnections();
@@ -237,6 +265,7 @@ public final class RemoteConnectionsConfigurable implements Configurable {
     }
 
     private void addConnection() {
+        cancelActiveTest();
         captureSelectedDraft();
         String name = "Remote connection";
         int suffix = 2;
@@ -253,6 +282,7 @@ public final class RemoteConnectionsConfigurable implements Configurable {
     }
 
     private void removeSelectedConnection() {
+        cancelActiveTest();
         captureSelectedDraft();
         int selectedIndex = connectionList.getSelectedIndex();
         if (selectedIndex < 0) {
@@ -298,12 +328,15 @@ public final class RemoteConnectionsConfigurable implements Configurable {
 
     private void showSelectedDraft() {
         boolean hasSelection = selectedDraft != null;
-        nameField.setEnabled(hasSelection);
-        queryEndpointField.setEnabled(hasSelection);
-        updateEndpointField.setEnabled(hasSelection);
-        usernameField.setEnabled(hasSelection);
-        passwordField.setEnabled(hasSelection);
-        clearPasswordCheckBox.setEnabled(hasSelection);
+        boolean fieldsEnabled = hasSelection && activeTest == null;
+        nameField.setEnabled(fieldsEnabled);
+        queryEndpointField.setEnabled(fieldsEnabled);
+        updateEndpointField.setEnabled(fieldsEnabled);
+        usernameField.setEnabled(fieldsEnabled);
+        passwordField.setEnabled(fieldsEnabled);
+        clearPasswordCheckBox.setEnabled(fieldsEnabled);
+        testConnectionButton.setEnabled(fieldsEnabled);
+        testStatusLabel.setText(" ");
         if (!hasSelection) {
             nameField.setText("");
             queryEndpointField.setText("");
@@ -320,6 +353,95 @@ public final class RemoteConnectionsConfigurable implements Configurable {
         char[] pending = pendingPasswords.get(selectedDraft.id);
         passwordField.setText(pending == null ? "" : new String(pending));
         clearPasswordCheckBox.setSelected(clearCredentialIds.contains(selectedDraft.id));
+    }
+
+    private void testSelectedConnection() {
+        captureSelectedDraft();
+        ConnectionDraft draft = selectedDraft;
+        if (draft == null) {
+            return;
+        }
+
+        RemoteConnection connection;
+        try {
+            connection = new RemoteConnection(draft.id, draft.name, draft.queryEndpoint,
+                    draft.updateEndpoint, draft.username);
+        } catch (IllegalArgumentException e) {
+            testStatusLabel.setText(e.getMessage());
+            return;
+        }
+
+        char[] pendingPassword = pendingPasswords.get(draft.id);
+        char[] passwordSnapshot = pendingPassword == null ? null : pendingPassword.clone();
+        boolean useSavedPassword = passwordSnapshot == null && !clearCredentialIds.contains(draft.id);
+        String connectionId = draft.id;
+        cancelActiveTest();
+        long requestGeneration = ++testGeneration;
+        testConnectionButton.setEnabled(false);
+        testStatusLabel.setText("Testing query endpoint with ASK {}…");
+        setConnectionFieldsEnabled(false);
+        activeTest = ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            try {
+                String password = passwordSnapshot == null
+                        ? (useSavedPassword ? credentials.getPassword(connectionId) : null)
+                        : new String(passwordSnapshot);
+                boolean result = sparqlClient.testConnection(connection, password);
+                String message = result
+                        ? "Connection successful (ASK returned true)."
+                        : "Connection successful (ASK returned false).";
+                finishConnectionTest(requestGeneration, connectionId, message);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                finishConnectionTest(requestGeneration, connectionId, "Connection test canceled.");
+            } catch (IOException e) {
+                finishConnectionTest(requestGeneration, connectionId, "Connection test failed: " + e.getMessage());
+            } catch (RuntimeException e) {
+                finishConnectionTest(requestGeneration, connectionId,
+                        "Connection test failed; check the IDE credential store and connection settings.");
+            } finally {
+                if (passwordSnapshot != null) {
+                    Arrays.fill(passwordSnapshot, '\0');
+                }
+            }
+        });
+    }
+
+    private void finishConnectionTest(long requestGeneration, String connectionId, String message) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (root == null || requestGeneration != testGeneration || selectedDraft == null
+                    || !selectedDraft.id.equals(connectionId)) {
+                return;
+            }
+            activeTest = null;
+            setConnectionFieldsEnabled(true);
+            testConnectionButton.setEnabled(true);
+            testStatusLabel.setText(message);
+        });
+    }
+
+    private void cancelActiveTest() {
+        testGeneration++;
+        if (activeTest != null) {
+            activeTest.cancel(true);
+            activeTest = null;
+        }
+        if (testConnectionButton != null) {
+            boolean hasSelection = selectedDraft != null;
+            testConnectionButton.setEnabled(hasSelection);
+            setConnectionFieldsEnabled(hasSelection);
+        }
+    }
+
+    private void setConnectionFieldsEnabled(boolean enabled) {
+        if (nameField == null) {
+            return;
+        }
+        nameField.setEnabled(enabled);
+        queryEndpointField.setEnabled(enabled);
+        updateEndpointField.setEnabled(enabled);
+        usernameField.setEnabled(enabled);
+        passwordField.setEnabled(enabled);
+        clearPasswordCheckBox.setEnabled(enabled);
     }
 
     private List<RemoteConnection> currentConnections() {
