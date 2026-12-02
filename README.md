@@ -1,5 +1,10 @@
 # SPARQL Notebook for IntelliJ IDEA
 
+This plugin brings the notebook workflow from the
+[`zazuko/vscode-sparql-notebook`](https://github.com/zazuko/vscode-sparql-notebook)
+extension to IntelliJ IDEA, with compatibility details tracked in the upstream
+baseline below.
+
 Build with the Gradle wrapper to run tests and build/check the plugin ZIP. The
 IDE target uses Java 25; the Foojay resolver provisions that compiler toolchain
 if it is not already installed.
@@ -58,7 +63,21 @@ using the current form values and pending or saved credentials. A valid `false`
 ASK result still means the endpoint responded successfully; the update endpoint
 is not tested. Redirects are not followed to avoid forwarding credentials to a
 different URL. Use HTTPS when sending credentials; plain HTTP does not encrypt
-them in transit. Notebook query and update execution are not available yet.
+them in transit.
+
+In an open notebook, select a configured connection from the **Connection** menu
+and click **Run** on a SPARQL cell. Queries use the connection's query endpoint;
+updates use its separately configured update endpoint and fail clearly if none is
+configured. A cell comment such as `# [endpoint=https://example.org/sparql]`
+overrides the selected connection for that cell; the first remote override is
+used and saved connection credentials are not sent to it. Connection selection
+is for the current editor session and is not written into the notebook. Local
+file endpoint overrides and cells mixing local and remote endpoint comments are
+reported as unsupported. Results are currently shown as raw response text with
+their content type; richer result rendering and local RDF execution are planned
+later. SPARQL operation classification uses Apache Jena ARQ 6.3.0, licensed
+under Apache-2.0; the parser and its runtime dependencies are included in the
+plugin ZIP.
 
 ## License
 

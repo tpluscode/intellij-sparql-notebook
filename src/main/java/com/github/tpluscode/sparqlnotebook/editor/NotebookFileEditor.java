@@ -1,5 +1,11 @@
 package com.github.tpluscode.sparqlnotebook.editor;
 
+import com.github.tpluscode.sparqlnotebook.connection.RemoteConnection;
+import com.github.tpluscode.sparqlnotebook.connection.RemoteConnectionCredentials;
+import com.github.tpluscode.sparqlnotebook.connection.RemoteConnectionSettings;
+import com.github.tpluscode.sparqlnotebook.execution.CellEndpointResolver;
+import com.github.tpluscode.sparqlnotebook.execution.RemoteSparqlClient;
+import com.github.tpluscode.sparqlnotebook.execution.SparqlOperationClassifier;
 import com.github.tpluscode.sparqlnotebook.notebook.LinkedQueryFiles;
 import com.github.tpluscode.sparqlnotebook.notebook.MarkdownExporter;
 import com.github.tpluscode.sparqlnotebook.notebook.Notebook;
@@ -35,8 +41,11 @@ import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
+import javax.swing.DefaultListCellRenderer;
+import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
@@ -68,6 +77,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class NotebookFileEditor extends UserDataHolderBase implements FileEditor {
@@ -78,15 +88,24 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
     private final Document document;
     private final NotebookSerializer serializer = new NotebookSerializer();
     private final LinkedQueryFiles linkedQueryFiles = new LinkedQueryFiles();
+    private final RemoteConnectionSettings connectionSettings = ApplicationManager.getApplication()
+            .getService(RemoteConnectionSettings.class);
+    private final RemoteConnectionCredentials connectionCredentials = new RemoteConnectionCredentials();
+    private final CellEndpointResolver endpointResolver = new CellEndpointResolver();
+    private final RemoteSparqlClient sparqlClient = new RemoteSparqlClient();
     private final Map<Path, Document> linkedDocuments = new LinkedHashMap<>();
     private final Map<Document, DocumentListener> linkedDocumentListeners = new IdentityHashMap<>();
     private final Set<Document> synchronizingDocuments = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<Path> activeMerges = new HashSet<>();
+    private final Map<NotebookCell, CellExecutionView> executionViews = new IdentityHashMap<>();
     private final PropertyChangeSupport propertyChanges = new PropertyChangeSupport(this);
     private final JPanel component = new JPanel(new BorderLayout());
     private final JPanel cellList = new JPanel();
     private final JLabel message = new JLabel(" ");
     private Notebook notebook;
+    private JComboBox<RemoteConnection> connectionSelector;
+    private RemoteConnection selectedConnection;
+    private boolean loadingConnections;
     private boolean updatingDocument;
     private volatile boolean disposed;
     private final AtomicLong externalChangeVersion = new AtomicLong();
@@ -115,6 +134,30 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         toolbar.add(button("Add Markdown cell", () -> addCell(NotebookCell.markdown(""))));
         toolbar.add(button("Add SPARQL cell", () -> addCell(NotebookCell.sparql(""))));
         toolbar.add(button("Export Markdown", this::exportMarkdown));
+        toolbar.addSeparator();
+        toolbar.add(new JLabel("Connection:"));
+        connectionSelector = new JComboBox<>();
+        connectionSelector.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public java.awt.Component getListCellRendererComponent(JList<?> list, Object value, int index,
+                                                                    boolean isSelected, boolean cellHasFocus) {
+                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                setText(value instanceof RemoteConnection connection ? connection.name() : "Select connection");
+                return this;
+            }
+        });
+        connectionSelector.addActionListener(event -> {
+            if (!loadingConnections) {
+                RemoteConnection connection = (RemoteConnection) connectionSelector.getSelectedItem();
+                if (!Objects.equals(selectedConnection, connection)) {
+                    selectedConnection = connection;
+                    cancelRunningExecutions("Connection selection changed. Run the cell again.");
+                }
+            }
+        });
+        toolbar.add(connectionSelector);
+        toolbar.add(button("Refresh connections", this::reloadConnections));
+        reloadConnections();
 
         cellList.setLayout(new BoxLayout(cellList, BoxLayout.Y_AXIS));
         message.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
@@ -154,6 +197,141 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         return button;
     }
 
+    private void reloadConnections() {
+        if (connectionSelector == null) {
+            return;
+        }
+        RemoteConnection previousSelection = selectedConnection;
+        String previousId = previousSelection == null ? null : previousSelection.id();
+        RemoteConnection restoredSelection = null;
+        loadingConnections = true;
+        try {
+            connectionSelector.removeAllItems();
+            connectionSelector.addItem(null);
+            for (RemoteConnection connection : connectionSettings.getConnections()) {
+                connectionSelector.addItem(connection);
+                if (connection.id().equals(previousId)) {
+                    restoredSelection = connection;
+                }
+            }
+            connectionSelector.setSelectedItem(restoredSelection);
+            selectedConnection = restoredSelection;
+        } finally {
+            loadingConnections = false;
+        }
+        if (!Objects.equals(previousSelection, restoredSelection)) {
+            cancelRunningExecutions("Connection configuration changed. Run the cell again.");
+        }
+    }
+
+    private void executeCell(NotebookCell cell, CellExecutionView view) {
+        if (disposed || project.isDisposed() || notebook == null || !notebook.cells().contains(cell)) {
+            return;
+        }
+        if (view.request != null) {
+            view.request.cancel(true);
+        }
+        long requestGeneration = ++view.generation;
+        String sparql = cell.value();
+        RemoteConnection connection = selectedConnection;
+        view.output.setText("Running…");
+        view.output.setForeground(java.awt.Color.GRAY);
+        view.outputPane.setVisible(true);
+        view.outputPane.revalidate();
+        view.runButton.setEnabled(false);
+        view.request = ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            try {
+                CellEndpointResolver.Resolution resolution = endpointResolver.resolve(sparql, connection);
+                String password = resolution.useConnectionCredentials() && connection != null
+                        ? connectionCredentials.getPassword(connection.id())
+                        : null;
+                RemoteSparqlClient.Result result = sparqlClient.execute(resolution, connection, sparql, password);
+                finishCellExecution(cell, view, requestGeneration, result, null);
+            } catch (IllegalArgumentException e) {
+                finishCellExecution(cell, view, requestGeneration, null, e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                finishCellExecution(cell, view, requestGeneration, null, "Execution canceled.");
+            } catch (IOException e) {
+                finishCellExecution(cell, view, requestGeneration, null, e.getMessage());
+            } catch (RuntimeException e) {
+                finishCellExecution(cell, view, requestGeneration, null, "SPARQL execution failed.");
+            }
+        });
+    }
+
+    private void finishCellExecution(NotebookCell cell, CellExecutionView view, long requestGeneration,
+                                     RemoteSparqlClient.Result result, String failure) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (disposed || project.isDisposed() || notebook == null || executionViews.get(cell) != view
+                    || view.generation != requestGeneration || !notebook.cells().contains(cell)) {
+                return;
+            }
+            view.request = null;
+            view.runButton.setEnabled(true);
+            if (failure != null) {
+                view.output.setText("Execution failed: " + failure);
+                view.output.setForeground(java.awt.Color.RED.darker());
+            } else {
+                String output = result.body();
+                if (result.operation() == SparqlOperationClassifier.Operation.UPDATE
+                        && output.isBlank()) {
+                    output = "Update completed successfully.";
+                } else if (!result.contentType().isBlank()) {
+                    output = result.contentType() + "\n\n" + output;
+                }
+                view.output.setText(output);
+                view.output.setForeground(null);
+            }
+            view.output.setCaretPosition(0);
+            view.outputPane.setVisible(true);
+            view.outputPane.revalidate();
+            view.outputPane.repaint();
+        }, ModalityState.defaultModalityState());
+    }
+
+    private void invalidateCellExecution(NotebookCell cell) {
+        CellExecutionView view = executionViews.get(cell);
+        if (view == null) {
+            return;
+        }
+        view.generation++;
+        if (view.request != null) {
+            view.request.cancel(true);
+            view.request = null;
+            view.runButton.setEnabled(true);
+        }
+        if (view.outputPane.isVisible()) {
+            view.output.setText("SPARQL changed. Run the cell again to refresh results.");
+            view.output.setForeground(java.awt.Color.GRAY);
+        }
+    }
+
+    private void cancelRunningExecutions(String status) {
+        for (CellExecutionView view : executionViews.values()) {
+            if (view.request == null) {
+                continue;
+            }
+            view.generation++;
+            view.request.cancel(true);
+            view.request = null;
+            view.runButton.setEnabled(true);
+            view.output.setText(status);
+            view.output.setForeground(java.awt.Color.GRAY);
+            view.outputPane.setVisible(true);
+        }
+    }
+
+    private void cancelAllCellExecutions() {
+        for (CellExecutionView view : executionViews.values()) {
+            view.generation++;
+            if (view.request != null) {
+                view.request.cancel(true);
+                view.request = null;
+            }
+        }
+    }
+
     private Notebook deserializeDocument() {
         String text = document.getText();
         return text.isEmpty() ? Notebook.empty() : serializer.deserialize(text);
@@ -180,7 +358,9 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
     }
 
     private void rebuildCells() {
+        cancelAllCellExecutions();
         cellList.removeAll();
+        executionViews.clear();
         if (notebook != null) {
             for (int index = 0; index < notebook.cells().size(); index++) {
                 int cellIndex = index;
@@ -201,7 +381,12 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         JPanel header = new JPanel(new BorderLayout());
         header.add(new JLabel(cell.kind() == NotebookCell.MARKDOWN ? "Markdown" : "SPARQL"), BorderLayout.WEST);
         JPanel controls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        CellExecutionView executionView = cell.kind() == NotebookCell.CODE ? new CellExecutionView() : null;
         if (cell.kind() == NotebookCell.CODE) {
+            executionViews.put(cell, executionView);
+            JButton runButton = button("Run", () -> executeCell(cell, executionView));
+            executionView.runButton = runButton;
+            controls.add(runButton);
             controls.add(button(cell.linkedFile() == null ? "Link query" : "Change link", () -> linkCell(cell)));
             if (cell.linkedFile() != null) {
                 controls.add(button("Unlink", () -> unlinkCell(cell)));
@@ -241,6 +426,9 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
             scrollPane.setTransferHandler(transferHandler);
         }
         panel.add(scrollPane, BorderLayout.CENTER);
+        if (executionView != null) {
+            panel.add(executionView.outputPane, BorderLayout.SOUTH);
+        }
         return panel;
     }
 
@@ -248,6 +436,7 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
         if (notebook == null || updatingDocument || value.equals(cell.value())) {
             return;
         }
+        invalidateCellExecution(cell);
         boolean wasModified = isModified();
         cell.setValue(value);
         writeNotebookDocument(this::synchronizeNotebookChanges);
@@ -841,10 +1030,27 @@ public final class NotebookFileEditor extends UserDataHolderBase implements File
             return;
         }
         disposed = true;
+        cancelAllCellExecutions();
+        executionViews.clear();
         document.removeDocumentListener(documentListener);
         linkedDocumentListeners.forEach((linkedDocument, listener) -> linkedDocument.removeDocumentListener(listener));
         linkedDocumentListeners.clear();
         linkedDocuments.clear();
+    }
+
+    private static final class CellExecutionView {
+        private final JTextArea output = new JTextArea(4, 80);
+        private final JScrollPane outputPane = new JScrollPane(output);
+        private JButton runButton;
+        private Future<?> request;
+        private long generation;
+
+        private CellExecutionView() {
+            output.setEditable(false);
+            output.setLineWrap(false);
+            outputPane.setPreferredSize(new Dimension(600, 100));
+            outputPane.setVisible(false);
+        }
     }
 
     private enum NotebookEditorState implements FileEditorState {

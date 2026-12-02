@@ -7,6 +7,7 @@ import com.github.tpluscode.sparqlnotebook.connection.RemoteConnection;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -17,6 +18,8 @@ import java.util.Base64;
 
 public final class RemoteSparqlClient {
     private static final String ASK_QUERY = "ASK {}";
+    private static final String QUERY_ACCEPT = "application/sparql-results+json, application/sparql-results+xml, "
+            + "text/turtle, application/rdf+xml, application/n-triples, application/n-quads, */*;q=0.1";
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private final HttpClient httpClient;
     private final Duration requestTimeout;
@@ -34,28 +37,8 @@ public final class RemoteSparqlClient {
     }
 
     public boolean testConnection(RemoteConnection connection, String password) throws IOException, InterruptedException {
-        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(URI.create(connection.queryEndpoint()))
-                .timeout(requestTimeout)
-                .header("Accept", "application/sparql-results+json")
-                .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                .POST(HttpRequest.BodyPublishers.ofString("query=" + java.net.URLEncoder.encode(ASK_QUERY,
-                        StandardCharsets.UTF_8), StandardCharsets.UTF_8));
-
-        if (password != null) {
-            String credentials = connection.username() + ":" + password;
-            String encodedCredentials = Base64.getEncoder().encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
-            requestBuilder.header("Authorization", "Basic " + encodedCredentials);
-        }
-
-        HttpResponse<String> response;
-        try {
-            response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        } catch (HttpTimeoutException e) {
-            throw new IOException("Query endpoint request timed out");
-        } catch (IOException e) {
-            throw new IOException("Could not reach query endpoint");
-        }
-
+        HttpResponse<String> response = send(URI.create(connection.queryEndpoint()),
+                SparqlOperationClassifier.Operation.QUERY, ASK_QUERY, connection.username(), password);
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IOException("Query endpoint returned HTTP " + response.statusCode());
         }
@@ -71,5 +54,55 @@ public final class RemoteSparqlClient {
             throw new IOException("Query endpoint returned an invalid SPARQL ASK response");
         }
         return booleanResult.booleanValue();
+    }
+
+    public Result execute(CellEndpointResolver.Resolution resolution, RemoteConnection connection,
+                          String sparql, String password) throws IOException, InterruptedException {
+        String username = resolution.useConnectionCredentials() && connection != null ? connection.username() : "";
+        String credential = resolution.useConnectionCredentials() ? password : null;
+        HttpResponse<String> response = send(resolution.endpoint(), resolution.operation(), sparql, username, credential);
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new IOException("SPARQL endpoint returned HTTP " + response.statusCode());
+        }
+        return new Result(resolution.operation(), response.headers().firstValue("Content-Type").orElse(""),
+                response.body());
+    }
+
+    private HttpResponse<String> send(URI endpoint, SparqlOperationClassifier.Operation operation, String sparql,
+                                     String username, String password) throws IOException, InterruptedException {
+        boolean update = operation == SparqlOperationClassifier.Operation.UPDATE;
+        String contentType = update
+                ? "application/sparql-update; charset=UTF-8"
+                : "application/x-www-form-urlencoded; charset=UTF-8";
+        String body = update
+                ? sparql
+                : "query=" + URLEncoder.encode(sparql, StandardCharsets.UTF_8);
+        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(endpoint)
+                .timeout(requestTimeout)
+                .header("Accept", update ? "*/*" : QUERY_ACCEPT)
+                .header("Content-Type", contentType)
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+
+        if (password != null && !password.isEmpty() && username != null && !username.isBlank()) {
+            String credentials = username + ":" + password;
+            String encodedCredentials = Base64.getEncoder().encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
+            requestBuilder.header("Authorization", "Basic " + encodedCredentials);
+        }
+
+        try {
+            return httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (HttpTimeoutException e) {
+            throw new IOException("SPARQL endpoint request timed out");
+        } catch (IOException e) {
+            throw new IOException("Could not reach SPARQL endpoint");
+        }
+    }
+
+    public record Result(SparqlOperationClassifier.Operation operation, String contentType, String body) {
+        public Result {
+            if (operation == null || contentType == null || body == null) {
+                throw new IllegalArgumentException("SPARQL execution result fields are required");
+            }
+        }
     }
 }

@@ -26,6 +26,9 @@ dependencies {
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
     implementation("com.fasterxml.jackson.core:jackson-databind:2.18.2")
+    implementation("org.apache.jena:jena-arq:6.3.0") {
+        exclude(group = "org.slf4j", module = "slf4j-api")
+    }
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.11.3")
 }
 

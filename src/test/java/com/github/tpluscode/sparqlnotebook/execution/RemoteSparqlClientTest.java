@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -98,6 +99,74 @@ class RemoteSparqlClientTest {
             IOException exception = assertThrows(IOException.class,
                     () -> client.testConnection(endpoint.connection(), null));
             assertTrue(exception.getMessage().contains("timed out"));
+        }
+    }
+
+    @Test
+    void postsQueriesAsFormDataAndReturnsTheRawResult() throws Exception {
+        String query = "SELECT * WHERE { ?s ?p ?o }";
+        try (MockEndpoint endpoint = new MockEndpoint(200, "{\"results\":{\"bindings\":[]}}")) {
+            RemoteConnection connection = endpoint.connection();
+            CellEndpointResolver.Resolution resolution = new CellEndpointResolver().resolve(query, connection);
+            RemoteSparqlClient client = new RemoteSparqlClient(Duration.ofSeconds(1), Duration.ofSeconds(1));
+
+            RemoteSparqlClient.Result result = client.execute(resolution, connection, query, null);
+
+            assertEquals("POST", endpoint.method.get());
+            assertEquals("query=" + query, URLDecoder.decode(endpoint.body.get(), StandardCharsets.UTF_8));
+            assertTrue(endpoint.contentType.get().startsWith("application/x-www-form-urlencoded"));
+            assertTrue(endpoint.accept.get().contains("application/sparql-results+json"));
+            assertEquals("{\"results\":{\"bindings\":[]}}", result.body());
+        }
+    }
+
+    @Test
+    void postsUpdatesToTheConfiguredUpdateEndpoint() throws Exception {
+        String update = "INSERT DATA { <urn:s> <urn:p> <urn:o> }";
+        try (MockEndpoint endpoint = new MockEndpoint(204, "")) {
+            RemoteConnection connection = RemoteConnection.create("Test", endpoint.connection().queryEndpoint(),
+                    endpoint.connection().queryEndpoint(), "alice");
+            CellEndpointResolver.Resolution resolution = new CellEndpointResolver().resolve(update, connection);
+            RemoteSparqlClient client = new RemoteSparqlClient(Duration.ofSeconds(1), Duration.ofSeconds(1));
+
+            RemoteSparqlClient.Result result = client.execute(resolution, connection, update, "secret");
+            String expected = "Basic " + Base64.getEncoder().encodeToString("alice:secret".getBytes(StandardCharsets.UTF_8));
+
+            assertEquals("POST", endpoint.method.get());
+            assertEquals(update, endpoint.body.get());
+            assertTrue(endpoint.contentType.get().startsWith("application/sparql-update"));
+            assertEquals(expected, endpoint.authorization.get());
+            assertEquals(SparqlOperationClassifier.Operation.UPDATE, result.operation());
+        }
+    }
+
+    @Test
+    void doesNotSendSavedCredentialsToCellEndpointOverrides() throws Exception {
+        try (MockEndpoint endpoint = new MockEndpoint(200, "{\"results\":{\"bindings\":[]}}")) {
+            RemoteConnection connection = endpoint.connection("alice");
+            String query = "# [endpoint=" + connection.queryEndpoint() + "]\nSELECT * WHERE { ?s ?p ?o }";
+            CellEndpointResolver.Resolution resolution = new CellEndpointResolver().resolve(query, connection);
+            RemoteSparqlClient client = new RemoteSparqlClient(Duration.ofSeconds(1), Duration.ofSeconds(1));
+
+            client.execute(resolution, connection, query, "secret");
+
+            assertNull(endpoint.authorization.get());
+        }
+    }
+
+    @Test
+    void reportsExecutionHttpErrorsWithoutIncludingResponseBodies() throws Exception {
+        try (MockEndpoint endpoint = new MockEndpoint(500, "private-server-error")) {
+            String query = "ASK { ?s ?p ?o }";
+            RemoteConnection connection = endpoint.connection();
+            CellEndpointResolver.Resolution resolution = new CellEndpointResolver().resolve(query, connection);
+            RemoteSparqlClient client = new RemoteSparqlClient(Duration.ofSeconds(1), Duration.ofSeconds(1));
+
+            IOException exception = assertThrows(IOException.class,
+                    () -> client.execute(resolution, connection, query, null));
+
+            assertTrue(exception.getMessage().contains("HTTP 500"));
+            assertFalse(exception.getMessage().contains("private-server-error"));
         }
     }
 
